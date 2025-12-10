@@ -151,6 +151,8 @@ class Scheduler(SchedulerInterface):
             scheduler_config=vllm_config.scheduler_config,
             mm_registry=mm_registry,
         )
+        # EC Connector: requests in process of async EC loading or recving
+        self.finished_recving_ec_req_ids: set[str] = set()
 
         # NOTE(woosuk): Here, "encoder" includes the vision encoder (and
         # projector if needed) for MM models as well as encoder-decoder
@@ -337,7 +339,6 @@ class Scheduler(SchedulerInterface):
                     self.encoder_cache_manager.allocate(request, i)
                     if self.ec_connector is not None:
                         self.ec_connector.update_state_after_alloc(request, i)
-
         # Record the LoRAs in scheduled_running_reqs
         scheduled_loras: set[int] = set()
         if self.lora_config:
@@ -349,6 +350,11 @@ class Scheduler(SchedulerInterface):
         # Use a temporary RequestQueue to collect requests that need to be
         # skipped and put back at the head of the waiting queue later
         skipped_waiting_requests = create_request_queue(self.policy)
+
+        if external_load_encoder_input > 0:
+            skipped_waiting_requests.prepend_request(request)
+            request.status = RequestStatus.WAITING_FOR_REMOTE_ECS
+            continue
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
@@ -370,6 +376,18 @@ class Scheduler(SchedulerInterface):
                         self.waiting.pop_request()
                         skipped_waiting_requests.prepend_request(request)
                         continue
+
+                if request.status == RequestStatus.WAITING_FOR_REMOTE_ECS:
+                    is_ec_ready = self._update_waiting_for_remote_ec(request)
+                    if is_ec_ready:
+                        request.status = RequestStatus.WAITING
+                    else:
+                    logger.debug(
+                        "%s is still in WAITING_FOR_REMOTE_ECS state.",
+                        request.request_id)
+                    self.waiting.pop_request()
+                    skipped_waiting_requests.prepend_request(request)
+                    continue
 
                 # Skip request if the structured output request is still waiting
                 # for FSM compilation.
@@ -527,6 +545,11 @@ class Scheduler(SchedulerInterface):
                     # into the WAITING_FOR_REMOTE_KV state.
                     skipped_waiting_requests.prepend_request(request)
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    continue
+
+                if external_load_encoder_input > 0:
+                    skipped_waiting_requests.prepend_request(request)
+                    request.status = RequestStatus.WAITING_FOR_REMOTE_ECS
                     continue
 
                 req_index += 1
@@ -1195,7 +1218,8 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
 
         delay_free_blocks, kv_xfer_params = self._connector_finished(request)
-        self.encoder_cache_manager.free(request)
+        delay_free_ec, _ = self._ec_connector_finished(request)
+
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
@@ -1203,6 +1227,8 @@ class Scheduler(SchedulerInterface):
 
         if not delay_free_blocks:
             self._free_blocks(request)
+        if not delay_free_ec:
+            self.encoder_cache_manager.free(request)
 
         return kv_xfer_params
 
@@ -1341,3 +1367,58 @@ class Scheduler(SchedulerInterface):
                     "but the request is already freed.", req_id)
             else:
                 self._free_blocks(self.requests[req_id])
+
+    ########################################################################
+    # EC Connector Related Methods
+    ########################################################################
+
+    def _ec_connector_finished(
+            self, request: Request) -> tuple[bool, Optional[dict[str, Any]]]:
+        """
+        Invoke the EC connector request_finished() method if applicable.
+
+        Returns optional kv transfer parameters to be included with the
+        request outputs.
+        """
+        if self.ec_connector is None:
+            return False, None
+
+        return self.ec_connector.request_finished(request)
+
+    def _update_waiting_for_remote_ec(self, request: Request) -> bool:
+        assert self.ec_connector is not None
+        if request.request_id not in self.finished_recving_ec_req_ids:
+            return False
+
+        # Return that we are ready.
+        self.finished_recving_ec_req_ids.remove(request.request_id)
+        return True
+
+    def _update_from_ec_xfer_finished(self,
+                                      ec_connector_output: ECConnectorOutput):
+        """
+        Ec Connector: update the scheduler state based on the output.
+
+        The Worker side connectors add finished_recving and
+        finished_sending reqs to the output.
+        * if finished_sending: free the blocks
+        # if finished_recving: add to state so we can
+            schedule the request during the next step.
+        """
+
+        if self.ec_connector is not None:
+            self.ec_connector.update_connector_output(ec_connector_output)
+
+        # KV Connector:: update recv and send status from last step.
+        for req_id in (ec_connector_output.finished_recving or ()):
+            logger.debug("Finished recving EC transfer for request %s", req_id)
+            self.finished_recving_ec_req_ids.add(req_id)
+        for req_id in (ec_connector_output.finished_sending or ()):
+            logger.debug("Finished sending EC transfer for request %s", req_id)
+            if req_id not in self.requests:
+                logger.warning(
+                    "Got finished sending EC transfer for request %s,"
+                    "but the request is already freed.", req_id)
+            else:
+                self.encoder_cache_manager.free(self.requests[req_id])
+

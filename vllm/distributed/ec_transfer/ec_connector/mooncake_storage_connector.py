@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 import os
 from dataclasses import dataclass
 from importlib import import_module
@@ -30,12 +31,12 @@ logger = init_logger(__name__)
 
 @dataclass
 class MMMeta:
-    mm_hash: str
-    num_token: int
+    req_id: str
+    mm_hashes: set(str)
 
     @staticmethod
-    def make_meta(mm_hash, num_token) -> "MMMeta":
-        return MMMeta(mm_hash=mm_hash, num_token=num_token)
+    def make_meta(req_id, mm_hashes) -> "MMMeta":
+        return MMMeta(req_id=req_id, mm_hashes=mm_hashes)
 
 
 @dataclass
@@ -53,9 +54,32 @@ class ECMooncakeStorageConnector(ECConnectorBase):
 
     def __init__(self, vllm_config: "VllmConfig", role: ECConnectorRole):
         super().__init__(vllm_config=vllm_config, role=role)
-        # mm_hash -> num_tokens
-        self._mm_datas_need_loads: dict[str, int] = {}
+        # req_id -> mm_hashes
+        self._mm_datas_need_loads: dict[str, set[str]] = {}
         self.store = ECMooncakeStore(vllm_config)
+        self.device = self._vllm_config.device_config.device
+
+        self._pending_load_reqs: asyncio.Queue[str] = asyncio.Queue()
+        self._pending_save_reqs: asyncio.Queue[str] = asyncio.Queue()
+
+        self._finished_load_reqs: asyncio.Queue[str] = asyncio.Queue()
+        self._finished_save_reqs: asyncio.Queue[str] = asyncio.Queue()
+
+        self._loader_task = asyncio.get_event_loop().create_task(self._loader_loop())
+        self._saver_task = asyncio.get_event_loop().create_task(self._saver_loop())
+
+    async def _loader_loop(self) -> None:
+        while True:
+            req_id, mm_hashes, encoder_cache = await self._peing_load_hashes.get()
+            tensors = await asyncio.to_thread(
+                self.store.batch_get, mm_hashes, self.device
+            )
+            for mm_hash, ec_cache in zip(mm_hashes, tensors):
+                encoder_cache[mm_hash] = ec_cache
+                if ec_cache is None:
+                    logger.error("Load failed for %s", mm_hash)
+                logger.debug("Load tensor for %s successfully", mm_hash)
+            await self._finished_load_reqs.put(req_id)
 
     def start_load_caches(self, encoder_cache, **kwargs) -> None:
         """
@@ -79,20 +103,22 @@ class ECMooncakeStorageConnector(ECConnectorBase):
         if not metadata.mm_datas:
             return
 
-        mm_hashes = [
-            mm_data.mm_hash for mm_data in metadata.mm_datas
-            if mm_data.mm_hash not in encoder_cache
-        ]
-        device = self._vllm_config.device_config.device
-        tensors = self.store.batch_get(mm_hashes, device)
+        for mm_data in metadata.mm_datas:
+            self._pending_load_reqs.put_nowait((mm_data.req_id, list(mm_data.mm_hashes), encoder_cache))
 
-        for mm_hash, ec_cache in zip(mm_hashes, tensors):
-            encoder_cache[mm_hash] = ec_cache
-            if ec_cache is None:
-                logger.error("Load failed for %s", mm_hash)
-            logger.debug("Load tensor for %s successfully", mm_hash)
+    async def _saver_loop(self):
+        while True:
+            req_id, mm_hashes, encoder_cache = await self._pending_save_batches.get()
+            await asyncio.to_thread(
+                self.store.batch_put,
+                mm_hashes,
+                [encoder_cache[hash] for hash in mm_hashes]
+            )
+            await self._finished_save_reqs.put(req_id)
 
-    def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
+
+
+    def save_caches(self, encoder_cache, mm_hashes, **kwargs) -> None:
         """
         Save the encoder cache to the connector.
 
@@ -110,10 +136,27 @@ class ECMooncakeStorageConnector(ECConnectorBase):
             return
         assert encoder_cache is not None
         assert mm_hash is not None
-        self.store.batch_put([mm_hash], [encoder_cache[mm_hash]])
+        self._pending_save_batches.put_nowait((req_id, mm_hashes, encoder_cache))
 
     def wait_for_save(self):
-        self.store.wait_for_put()
+        return
+
+    def get_finished(
+        self, finished_req_ids: set[str]
+    ) -> tuple[Optional[set[str]], Optional[set[str]]]:
+        finished_load = self._get_finished_queue_request(self._finished_load_reqs)
+        finished_save = self._get_finished_queue_request(self._finished_save_reqs)
+        return finished_load, finished_save
+
+    def _get_finished_queue_request(self, q: asyncio.Queue) -> set[str]:
+        finished_reqs = set()
+        try:
+            while True:
+                req_id = q.get_nowait()
+                items.add(req_id)
+        except asyncio.QueueEmpty:
+            pass
+        return finished_reqs
 
     def has_caches(
         self,
@@ -146,9 +189,9 @@ class ECMooncakeStorageConnector(ECConnectorBase):
         Update ECConnector state after encoder cache allocation.
         """
         mm_hash = request.mm_features[index].identifier
-        num_encoder_token = request.get_num_encoder_tokens(index)
         # Insert mm_hash only if this block has not been recorded yet.
-        self._mm_datas_need_loads[mm_hash] = num_encoder_token
+        self._mm_datas_need_loads.setdefault(request.request_id, set()).add(mm_hash)
+
 
     def build_connector_meta(
         self,
@@ -167,3 +210,17 @@ class ECMooncakeStorageConnector(ECConnectorBase):
             meta.add_mm_data(MMMeta.make_meta(mm_hash, num_encoder_token))
         self._mm_datas_need_loads.clear()
         return meta
+
+    def request_finished(
+            self, request: "Request") -> tuple[bool, Optional[dict[str, Any]]]:
+        """
+        Called when a request has finished, before its encoder cache is freed.
+
+        Returns:
+            True if the request is being saved/sent asynchronously and cached
+            should not be freed until the request_id is returned from
+            get_finished().
+        """
+        if not self.is_producer:
+            return False, None
+        return True, None

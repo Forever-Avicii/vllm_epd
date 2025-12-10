@@ -220,6 +220,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin,
             model_config.is_multimodal_raw_input_only_model)
         # This will be overridden in load_model()
         self.is_multimodal_pruning_enabled = False
+        self.req_id_to_mm_hash: dict[str, set[str]] = {}
         self.max_model_len = model_config.max_model_len
         self.dcp_world_size = self.parallel_config.decode_context_parallel_size
         self.max_num_tokens = scheduler_config.max_num_batched_tokens
@@ -1540,6 +1541,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin,
                 mm_hash = mm_feature.identifier
                 mm_kwargs.append(mm_feature.data)
                 mm_hashes_pos.append((mm_hash, mm_feature.mm_position))
+                self.req_id_to_mm_hash.setdefault(req_id, set()).add(mm_hash)
 
         return mm_kwargs, mm_hashes_pos
 
@@ -1609,7 +1611,8 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin,
                 is_embed=pos_info.is_embed,
             )
             logger.debug("Finish execute for mm hash %s", mm_hash)
-            self.maybe_save_ec_to_connector(self.encoder_cache, mm_hash)
+        for req_id, mm_hashes in self.req_id_to_mm_hash.items():
+            self.maybe_save_ec_to_connector(self.encoder_cache, list(mm_hashes), req_id)
 
         self.maybe_wait_for_ec_save()
 
