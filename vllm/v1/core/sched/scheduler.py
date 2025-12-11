@@ -35,7 +35,7 @@ from vllm.v1.engine import (EngineCoreEventType, EngineCoreOutput,
                             EngineCoreOutputs)
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import SchedulerStats
-from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput, ECConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -214,9 +214,15 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
+        # Use a temporary RequestQueue to collect requests that need to be
+        # skipped and put back at the head of the waiting queue later
+        skipped_waiting_requests = create_request_queue(self.policy)
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
+            running_req_ids = [r.request_id for r in self.running]
+            logger.info(f"running_req_ids = {running_req_ids}")
             request = self.running[req_index]
 
             num_new_tokens = (request.num_tokens_with_spec +
@@ -308,6 +314,17 @@ class Scheduler(SchedulerInterface):
                 break
             assert new_blocks is not None
 
+            if external_load_encoder_input:
+                for i in external_load_encoder_input:
+                    self.encoder_cache_manager.allocate(request, i, False)
+                    if self.ec_connector is not None:
+                        self.ec_connector.update_state_after_alloc(request, i)
+                self.running.remove(request)
+                skipped_waiting_requests.prepend_request(request)
+                request.status = RequestStatus.WAITING_FOR_REMOTE_ECS
+                req_index += 1
+                continue
+
             # Schedule the request.
             scheduled_running_reqs.append(request)
             req_to_new_blocks[request.request_id] = new_blocks
@@ -332,13 +349,9 @@ class Scheduler(SchedulerInterface):
                     encoder_inputs_to_schedule)
                 # Allocate the encoder cache.
                 for i in encoder_inputs_to_schedule:
-                    self.encoder_cache_manager.allocate(request, i)
+                    self.encoder_cache_manager.allocate(request, i, True)
                 encoder_compute_budget = new_encoder_compute_budget
-            if external_load_encoder_input:
-                for i in external_load_encoder_input:
-                    self.encoder_cache_manager.allocate(request, i)
-                    if self.ec_connector is not None:
-                        self.ec_connector.update_state_after_alloc(request, i)
+
         # Record the LoRAs in scheduled_running_reqs
         scheduled_loras: set[int] = set()
         if self.lora_config:
@@ -346,15 +359,6 @@ class Scheduler(SchedulerInterface):
                 req.lora_request.lora_int_id for req in scheduled_running_reqs
                 if req.lora_request and req.lora_request.lora_int_id > 0)
             assert len(scheduled_loras) <= self.lora_config.max_loras
-
-        # Use a temporary RequestQueue to collect requests that need to be
-        # skipped and put back at the head of the waiting queue later
-        skipped_waiting_requests = create_request_queue(self.policy)
-
-        if external_load_encoder_input > 0:
-            skipped_waiting_requests.prepend_request(request)
-            request.status = RequestStatus.WAITING_FOR_REMOTE_ECS
-            continue
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
@@ -382,9 +386,9 @@ class Scheduler(SchedulerInterface):
                     if is_ec_ready:
                         request.status = RequestStatus.WAITING
                     else:
-                    logger.debug(
-                        "%s is still in WAITING_FOR_REMOTE_ECS state.",
-                        request.request_id)
+                        logger.debug(
+                            "%s is still in WAITING_FOR_REMOTE_ECS state.",
+                            request.request_id)
                     self.waiting.pop_request()
                     skipped_waiting_requests.prepend_request(request)
                     continue
@@ -512,6 +516,19 @@ class Scheduler(SchedulerInterface):
                 else:
                     num_encoder_tokens = 0
 
+                # Allocate for external load encoder cache,这块如果放在allocate slot下面会有问题，当发生wait for remote ec
+                # 并且第二次调度，突然出现前缀缓存时，会在第二次allocate_slots报错。
+                if external_load_encoder_input:
+                    for i in external_load_encoder_input:
+                        self.encoder_cache_manager.allocate(request, i, False)
+                        if self.ec_connector is not None:
+                            self.ec_connector.update_state_after_alloc(
+                                request, i)
+                    request = self.waiting.pop_request()
+                    skipped_waiting_requests.prepend_request(request)
+                    request.status = RequestStatus.WAITING_FOR_REMOTE_ECS
+                    continue
+
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens + num_external_computed_tokens,
@@ -547,11 +564,6 @@ class Scheduler(SchedulerInterface):
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     continue
 
-                if external_load_encoder_input > 0:
-                    skipped_waiting_requests.prepend_request(request)
-                    request.status = RequestStatus.WAITING_FOR_REMOTE_ECS
-                    continue
-
                 req_index += 1
                 self.running.append(request)
                 if self.log_stats:
@@ -582,15 +594,9 @@ class Scheduler(SchedulerInterface):
                         encoder_inputs_to_schedule)
                     # Allocate the encoder cache.
                     for i in encoder_inputs_to_schedule:
-                        self.encoder_cache_manager.allocate(request, i)
+                        self.encoder_cache_manager.allocate(request, i, True)
                     encoder_compute_budget = new_encoder_compute_budget
-                # Allocate for external load encoder cache
-                if external_load_encoder_input:
-                    for i in external_load_encoder_input:
-                        self.encoder_cache_manager.allocate(request, i)
-                        if self.ec_connector is not None:
-                            self.ec_connector.update_state_after_alloc(
-                                request, i)
+
         # Put back any skipped requests at the head of the waiting queue
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
@@ -709,8 +715,8 @@ class Scheduler(SchedulerInterface):
             # decoding. However, it is safe to call the method here because
             # encoder inputs are always part of the prompt, not the output,
             # and thus are unaffected by speculative decoding.
-            if request.has_encoder_inputs:
-                self._free_encoder_inputs(request)
+            #if request.has_encoder_inputs:
+                #self._free_encoder_inputs(request)
 
         # Clear the finished request IDs.
         # NOTE: We shouldn't do self.finished_req_ids.clear() here because
@@ -1060,6 +1066,10 @@ class Scheduler(SchedulerInterface):
             self._update_from_kv_xfer_finished(
                 model_runner_output.kv_connector_output)
 
+        if model_runner_output.ec_connector_output:
+            self._update_from_ec_xfer_finished(
+                model_runner_output.ec_connector_output)
+
         # Create EngineCoreOutputs for all clients that have requests with
         # outputs in this step.
         engine_core_outputs = {
@@ -1229,13 +1239,16 @@ class Scheduler(SchedulerInterface):
             self._free_blocks(request)
         if not delay_free_ec:
             self.encoder_cache_manager.free(request)
+            if not delay_free_blocks:
+                del self.requests[request.request_id]
 
         return kv_xfer_params
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
-        del self.requests[request.request_id]
+        # logger.info(f"del req = {request.request_id}")
+        # del self.requests[request.request_id]
 
     def get_num_unfinished_requests(self) -> int:
         return len(self.waiting) + len(self.running)
@@ -1367,6 +1380,8 @@ class Scheduler(SchedulerInterface):
                     "but the request is already freed.", req_id)
             else:
                 self._free_blocks(self.requests[req_id])
+                logger.info(f"del req = {req_id}")
+                del self.requests[req_id]
 
     ########################################################################
     # EC Connector Related Methods
@@ -1389,7 +1404,7 @@ class Scheduler(SchedulerInterface):
         assert self.ec_connector is not None
         if request.request_id not in self.finished_recving_ec_req_ids:
             return False
-
+        self.encoder_cache_manager.cache(request)
         # Return that we are ready.
         self.finished_recving_ec_req_ids.remove(request.request_id)
         return True
@@ -1421,4 +1436,4 @@ class Scheduler(SchedulerInterface):
                     "but the request is already freed.", req_id)
             else:
                 self.encoder_cache_manager.free(self.requests[req_id])
-
+                del self.requests[req_id]

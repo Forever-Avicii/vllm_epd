@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import os
+import threading
 from dataclasses import dataclass
 from importlib import import_module
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Optional, Union, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -32,7 +33,7 @@ logger = init_logger(__name__)
 @dataclass
 class MMMeta:
     req_id: str
-    mm_hashes: set(str)
+    mm_hashes: set[str]
 
     @staticmethod
     def make_meta(req_id, mm_hashes) -> "MMMeta":
@@ -56,29 +57,38 @@ class ECMooncakeStorageConnector(ECConnectorBase):
         super().__init__(vllm_config=vllm_config, role=role)
         # req_id -> mm_hashes
         self._mm_datas_need_loads: dict[str, set[str]] = {}
-        self.store = ECMooncakeStore(vllm_config)
         self.device = self._vllm_config.device_config.device
+        self.encoder_cache_events: dict[str, asyncio.Event] # mm_hash → load_finished
 
-        self._pending_load_reqs: asyncio.Queue[str] = asyncio.Queue()
-        self._pending_save_reqs: asyncio.Queue[str] = asyncio.Queue()
+        self.loop = asyncio.new_event_loop()
+        self.task_list = []
+        self.task_list.append(self.loop.create_task(self._loader_loop()))
+        self.task_list.append(self.loop.create_task(self._saver_loop()))
+
+        self._pending_load_reqs: asyncio.Queue[tuple[str, list[str], dict[str, Any]]] = asyncio.Queue()
+        self._pending_save_reqs: asyncio.Queue[tuple[str, list[str], dict[str, Any]]] = asyncio.Queue()
 
         self._finished_load_reqs: asyncio.Queue[str] = asyncio.Queue()
         self._finished_save_reqs: asyncio.Queue[str] = asyncio.Queue()
 
-        self._loader_task = asyncio.get_event_loop().create_task(self._loader_loop())
-        self._saver_task = asyncio.get_event_loop().create_task(self._saver_loop())
+        self.store = ECMooncakeStore(vllm_config, self.loop)
+        thread = threading.Thread(target=self.start_event_loop, daemon=True)
+        thread.start()
+
+    def start_event_loop(self):
+        """start event loop"""
+        current_thread = threading.current_thread()
+        self.loop.run_until_complete(asyncio.gather(*self.task_list))
+        self.loop.close()
 
     async def _loader_loop(self) -> None:
         while True:
-            req_id, mm_hashes, encoder_cache = await self._peing_load_hashes.get()
-            tensors = await asyncio.to_thread(
-                self.store.batch_get, mm_hashes, self.device
-            )
+            req_id, mm_hashes, encoder_cache = await self._pending_load_reqs.get()
+            tensors = self.store.batch_get(mm_hashes, self.device)
             for mm_hash, ec_cache in zip(mm_hashes, tensors):
                 encoder_cache[mm_hash] = ec_cache
                 if ec_cache is None:
                     logger.error("Load failed for %s", mm_hash)
-                logger.debug("Load tensor for %s successfully", mm_hash)
             await self._finished_load_reqs.put(req_id)
 
     def start_load_caches(self, encoder_cache, **kwargs) -> None:
@@ -103,20 +113,18 @@ class ECMooncakeStorageConnector(ECConnectorBase):
         if not metadata.mm_datas:
             return
 
-        for mm_data in metadata.mm_datas:
-            self._pending_load_reqs.put_nowait((mm_data.req_id, list(mm_data.mm_hashes), encoder_cache))
+        for mm_data in metadata.mm_datnnas:
+            asyncio.run_coroutine_threadsafe(
+                self._pending_load_reqs.put((mm_data.req_id, list(mm_data.mm_hashes), encoder_cache)),
+                self.loop
+            )
+        #logger.info(f"self._pending_load_reqs = {self._pending_load_reqs} ")
 
     async def _saver_loop(self):
         while True:
-            req_id, mm_hashes, encoder_cache = await self._pending_save_batches.get()
-            await asyncio.to_thread(
-                self.store.batch_put,
-                mm_hashes,
-                [encoder_cache[hash] for hash in mm_hashes]
-            )
+            req_id, mm_hashes, encoder_cache = await self._pending_save_reqs.get()
+            await self.store.batch_put(mm_hashes, [encoder_cache[h] for h in mm_hashes])
             await self._finished_save_reqs.put(req_id)
-
-
 
     def save_caches(self, encoder_cache, mm_hashes, **kwargs) -> None:
         """
@@ -135,8 +143,17 @@ class ECMooncakeStorageConnector(ECConnectorBase):
         if not self.is_producer:
             return
         assert encoder_cache is not None
-        assert mm_hash is not None
-        self._pending_save_batches.put_nowait((req_id, mm_hashes, encoder_cache))
+        assert mm_hashes is not None
+        req_id = kwargs.get("req_id")
+        if req_id is None:
+            raise ValueError("save caches requires a 'req_id' in kwargs")
+
+        if not isinstance(req_id, str):
+            raise TypeError(f"req_id must be a str, but got {type(req_id)}")
+        asyncio.run_coroutine_threadsafe(
+            self._pending_save_reqs.put((str(req_id), list(mm_hashes), encoder_cache)),
+            self.loop
+        )
 
     def wait_for_save(self):
         return
@@ -146,14 +163,14 @@ class ECMooncakeStorageConnector(ECConnectorBase):
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
         finished_load = self._get_finished_queue_request(self._finished_load_reqs)
         finished_save = self._get_finished_queue_request(self._finished_save_reqs)
-        return finished_load, finished_save
+        return finished_save, finished_load
 
     def _get_finished_queue_request(self, q: asyncio.Queue) -> set[str]:
         finished_reqs = set()
         try:
             while True:
                 req_id = q.get_nowait()
-                items.add(req_id)
+                finished_reqs.add(req_id)
         except asyncio.QueueEmpty:
             pass
         return finished_reqs
@@ -174,11 +191,13 @@ class ECMooncakeStorageConnector(ECConnectorBase):
             List of bool indicate that ith mm_data exist in cache or not
         """
         if index is not None:
-            return self.store.batch_exists(
+            res = self.store.batch_exists(
                 [request.mm_features[index].identifier])[0]
+            return res
 
         mm_hashes = [feature.identifier for feature in request.mm_features]
-        return self.store.batch_exists(mm_hashes)
+        res = self.store.batch_exists(mm_hashes)
+        return res
 
     def update_state_after_alloc(
         self,

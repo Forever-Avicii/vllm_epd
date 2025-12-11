@@ -2262,16 +2262,16 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin,
                             scheduler_output,
                             encoder_cache=self.encoder_cache,
                     ) as ec_connector_output:
-                        self._execute_mm_encoder(scheduler_output)
+                        self._execute_mm_encoder(scheduler_output, ec_connector_output)
                         return make_empty_encoder_model_runner_output(
                             scheduler_output)
 
                 if not scheduler_output.total_num_scheduled_tokens:
-                    if not has_kv_transfer_group():
+                    if not has_kv_transfer_group() and not has_ec_transfer():
                         # Return empty ModelRunnerOutput if no work to do.
                         return EMPTY_MODEL_RUNNER_OUTPUT
                     return self.kv_connector_no_forward(
-                        scheduler_output, self.vllm_config)
+                        scheduler_output, self.vllm_config, encoder_cache=self.encoder_cache)
                 if self.cache_config.kv_sharing_fast_prefill:
                     assert not self.input_batch.num_prompt_logprobs, (
                         "--kv-sharing-fast-prefill produces incorrect "
