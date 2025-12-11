@@ -221,8 +221,6 @@ class Scheduler(SchedulerInterface):
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
-            running_req_ids = [r.request_id for r in self.running]
-            logger.info(f"running_req_ids = {running_req_ids}")
             request = self.running[req_index]
 
             num_new_tokens = (request.num_tokens_with_spec +
