@@ -2262,9 +2262,9 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin,
                             scheduler_output,
                             encoder_cache=self.encoder_cache,
                     ) as ec_connector_output:
-                        self._execute_mm_encoder(scheduler_output, ec_connector_output)
+                        self._execute_mm_encoder(scheduler_output)
                         return make_empty_encoder_model_runner_output(
-                            scheduler_output)
+                            scheduler_output, ec_connector_output)
 
                 if not scheduler_output.total_num_scheduled_tokens:
                     if not has_kv_transfer_group() and not has_ec_transfer():

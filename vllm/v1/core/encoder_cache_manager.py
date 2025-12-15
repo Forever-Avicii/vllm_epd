@@ -178,6 +178,9 @@ class EncoderCacheManager:
         if mm_hash not in self.cached:
             self.cached[mm_hash] = set()
             self.has_cache[mm_hash] = has_cache
+        elif mm_hash in self.has_cache and not self.has_cache[mm_hash]:
+            self.cached[mm_hash].add(request_id)
+            return
 
         num_encoder_tokens = request.get_num_encoder_tokens(input_id)
 
@@ -251,9 +254,6 @@ class EncoderCacheManager:
         for input_id in input_ids:
             mm_hash = request.mm_features[input_id].identifier
             # The mm_hash not in cache or the req_id set is empty
-            if not self.has_cache.get(mm_hash, None):
-                logger.info("error not in has cache")
-                return
             self.has_cache[mm_hash] = True
 
     def get_freed_mm_hashes(self) -> list[str]:

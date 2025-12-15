@@ -248,13 +248,14 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens,
                     new_encoder_compute_budget,
                     external_load_encoder_input,
+                    can_allocate
                 ) = self._try_schedule_encoder_inputs(
                     request,
                     request.num_computed_tokens,
                     num_new_tokens,
                     encoder_compute_budget,
                 )
-
+            request.encoder_inputs_to_schedule = encoder_inputs_to_schedule
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
                 # reasons:
@@ -268,6 +269,17 @@ class Scheduler(SchedulerInterface):
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
+                req_index += 1
+                continue
+
+            if external_load_encoder_input:
+                for i in external_load_encoder_input:
+                    self.encoder_cache_manager.allocate(request, i, False)
+                    if self.ec_connector is not None:
+                        self.ec_connector.update_state_after_alloc(request, i)
+                self.running.remove(request)
+                skipped_waiting_requests.prepend_request(request)
+                request.status = RequestStatus.WAITING_FOR_REMOTE_ECS
                 req_index += 1
                 continue
 
@@ -312,17 +324,6 @@ class Scheduler(SchedulerInterface):
                 break
             assert new_blocks is not None
 
-            if external_load_encoder_input:
-                for i in external_load_encoder_input:
-                    self.encoder_cache_manager.allocate(request, i, False)
-                    if self.ec_connector is not None:
-                        self.ec_connector.update_state_after_alloc(request, i)
-                self.running.remove(request)
-                skipped_waiting_requests.prepend_request(request)
-                request.status = RequestStatus.WAITING_FOR_REMOTE_ECS
-                req_index += 1
-                continue
-
             # Schedule the request.
             scheduled_running_reqs.append(request)
             req_to_new_blocks[request.request_id] = new_blocks
@@ -361,6 +362,7 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
             while self.waiting and token_budget > 0:
+                waiting_req_ids = [r.request_id for r in self.waiting]
                 if len(self.running) == self.max_num_running_reqs:
                     break
 
@@ -384,9 +386,9 @@ class Scheduler(SchedulerInterface):
                     if is_ec_ready:
                         request.status = RequestStatus.WAITING
                     else:
-                        logger.debug(
-                            "%s is still in WAITING_FOR_REMOTE_ECS state.",
-                            request.request_id)
+                    logger.debug(
+                        "%s is still in WAITING_FOR_REMOTE_ECS state.",
+                        request.request_id)
                     self.waiting.pop_request()
                     skipped_waiting_requests.prepend_request(request)
                     continue
@@ -484,16 +486,17 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             new_encoder_compute_budget,
                             external_load_encoder_input,
+                            can_allocate
                         ) = self._try_schedule_encoder_inputs(
                             request,
                             num_computed_tokens,
                             num_new_tokens,
                             encoder_compute_budget,
                         )
-                        if num_new_tokens == 0:
-                            # The request cannot be scheduled.
+                        if num_new_tokens == 0 or not can_allocate:
                             break
 
+                request.encoder_inputs_to_schedule = encoder_inputs_to_schedule
                 # Handles an edge case when P/D Disaggregation
                 # is used with Spec Decoding where an
                 # extra block gets allocated which
@@ -515,7 +518,7 @@ class Scheduler(SchedulerInterface):
                     num_encoder_tokens = 0
 
                 # Allocate for external load encoder cache,这块如果放在allocate slot下面会有问题，当发生wait for remote ec
-                # 并且第二次调度，突然出现前缀缓存时，会在第二次allocate_slots报错。
+                # 并且第二次调度，出现前缀缓存时，会在第二次allocate_slots报错。
                 if external_load_encoder_input:
                     for i in external_load_encoder_input:
                         self.encoder_cache_manager.allocate(request, i, False)
@@ -776,7 +779,7 @@ class Scheduler(SchedulerInterface):
         num_computed_tokens: int,
         num_new_tokens: int,
         encoder_compute_budget: int,
-    ) -> tuple[list[int], int, int, list[int]]:
+    ) -> tuple[list[int], int, int, list[int], bool]:
         """
         Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -797,8 +800,9 @@ class Scheduler(SchedulerInterface):
         Note that num_computed_tokens includes both locally cached
         blocks and externally cached blocks (via KVConnector).
         """
+        can_allocate = True
         if num_new_tokens == 0 or not request.has_encoder_inputs:
-            return [], num_new_tokens, encoder_compute_budget, []
+            return [], num_new_tokens, encoder_compute_budget, [], can_allocate
         encoder_inputs_to_schedule: list[int] = []
         mm_features = request.mm_features
         assert mm_features is not None
@@ -820,7 +824,7 @@ class Scheduler(SchedulerInterface):
             if start_pos >= num_computed_tokens + num_new_tokens:
                 # The encoder input is not needed in this step.
                 break
-
+            end_poi = start_pos + num_encoder_tokens
             if self.is_encoder_decoder and num_computed_tokens > 0:
                 assert start_pos == 0, (
                     "Encoder input should be processed at the beginning of "
@@ -867,6 +871,7 @@ class Scheduler(SchedulerInterface):
             if not self.encoder_cache_manager.can_allocate(
                     request, i, encoder_compute_budget,
                     num_tokens_to_schedule):
+                can_allocate = False
                 # The encoder cache is full or the encoder budget is exhausted.
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
@@ -900,6 +905,7 @@ class Scheduler(SchedulerInterface):
             num_new_tokens,
             encoder_compute_budget,
             external_load_encoder_input,
+            can_allocate
         )
 
     def get_grammar_bitmask(
@@ -1245,8 +1251,6 @@ class Scheduler(SchedulerInterface):
     def _free_blocks(self, request: Request):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
-        # logger.info(f"del req = {request.request_id}")
-        # del self.requests[request.request_id]
 
     def get_num_unfinished_requests(self) -> int:
         return len(self.waiting) + len(self.running)
@@ -1378,7 +1382,6 @@ class Scheduler(SchedulerInterface):
                     "but the request is already freed.", req_id)
             else:
                 self._free_blocks(self.requests[req_id])
-                logger.info(f"del req = {req_id}")
                 del self.requests[req_id]
 
     ########################################################################

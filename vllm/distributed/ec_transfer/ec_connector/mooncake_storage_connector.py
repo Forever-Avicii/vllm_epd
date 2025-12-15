@@ -86,9 +86,9 @@ class ECMooncakeStorageConnector(ECConnectorBase):
             req_id, mm_hashes, encoder_cache = await self._pending_load_reqs.get()
             tensors = self.store.batch_get(mm_hashes, self.device)
             for mm_hash, ec_cache in zip(mm_hashes, tensors):
-                encoder_cache[mm_hash] = ec_cache
                 if ec_cache is None:
-                    logger.error("Load failed for %s", mm_hash)
+                    logger.error("Load failed for %s with error", mm_hash)
+                encoder_cache[mm_hash] = ec_cache
             await self._finished_load_reqs.put(req_id)
 
     def start_load_caches(self, encoder_cache, **kwargs) -> None:
@@ -113,7 +113,7 @@ class ECMooncakeStorageConnector(ECConnectorBase):
         if not metadata.mm_datas:
             return
 
-        for mm_data in metadata.mm_datnnas:
+        for mm_data in metadata.mm_datas:
             asyncio.run_coroutine_threadsafe(
                 self._pending_load_reqs.put((mm_data.req_id, list(mm_data.mm_hashes), encoder_cache)),
                 self.loop
@@ -240,6 +240,6 @@ class ECMooncakeStorageConnector(ECConnectorBase):
             should not be freed until the request_id is returned from
             get_finished().
         """
-        if not self.is_producer:
-            return False, None
-        return True, None
+        if self.is_producer and request.encoder_inputs_to_schedule:
+            return True, None
+        return False, None
