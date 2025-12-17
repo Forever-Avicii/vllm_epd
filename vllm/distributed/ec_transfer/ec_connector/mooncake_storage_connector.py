@@ -84,10 +84,25 @@ class ECMooncakeStorageConnector(ECConnectorBase):
     async def _loader_loop(self) -> None:
         while True:
             req_id, mm_hashes, encoder_cache = await self._pending_load_reqs.get()
-            tensors = self.store.batch_get(mm_hashes, self.device)
+            max_retries = 3
+            tensors = None
+            for attempt in range(1, max_retries + 1):
+                try:
+                    tensors = self.store.batch_get(mm_hashes, self.device)
+                    break
+                except Exception as e:
+                    logger.error(f"Batch get failed for {mm_hashes} (attempt {attempt}/{max_retries}) with error: {e}")
+                    await asyncio.sleep(0.1)  # 0.1秒等待
+                    if attempt == max_retries:
+                        # All retries failed, re-enqueue for delayed processing
+                        await self._pending_load_reqs.put((req_id, mm_hashes, encoder_cache))
+                        logger.error(f"Failed to load {mm_hashes}, delayed for later processing.")
+                        tensors = None
+            if tensors is None:
+                continue
             for mm_hash, ec_cache in zip(mm_hashes, tensors):
                 if ec_cache is None:
-                    logger.error("Load failed for %s with error", mm_hash)
+                    logger.error("Load failed for %s", mm_hash)
                 encoder_cache[mm_hash] = ec_cache
             await self._finished_load_reqs.put(req_id)
 
@@ -123,7 +138,16 @@ class ECMooncakeStorageConnector(ECConnectorBase):
     async def _saver_loop(self):
         while True:
             req_id, mm_hashes, encoder_cache = await self._pending_save_reqs.get()
-            await self.store.batch_put(mm_hashes, [encoder_cache[h] for h in mm_hashes])
+            max_retries = 3
+            for attempt in range(1, max_retries + 1):
+                try:
+                    await self.store.batch_put(mm_hashes, [encoder_cache[h] for h in mm_hashes])
+                    break
+                except Exception as e:
+                    logger.error(f"Batch put failed for {mm_hashes} (attempt {attempt}/{max_retries}) with error: {e}")
+                    await asyncio.sleep(0.1)  # 0.1秒等待
+                    if attempt == max_retries:
+                        logger.error(f"Failed to save caches for {mm_hashes} after {max_retries} retries")
             await self._finished_save_reqs.put(req_id)
 
     def save_caches(self, encoder_cache, mm_hashes, **kwargs) -> None:
@@ -146,10 +170,12 @@ class ECMooncakeStorageConnector(ECConnectorBase):
         assert mm_hashes is not None
         req_id = kwargs.get("req_id")
         if req_id is None:
-            raise ValueError("save caches requires a 'req_id' in kwargs")
+            logger.error("save caches requires a 'req_id' in kwargs, skip saving.")
+            return
 
         if not isinstance(req_id, str):
-            raise TypeError(f"req_id must be a str, but got {type(req_id)}")
+            logger.error(f"req_id must be a str, but got {type(req_id)}, skip saving.")
+            return
         asyncio.run_coroutine_threadsafe(
             self._pending_save_reqs.put((str(req_id), list(mm_hashes), encoder_cache)),
             self.loop
