@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import logging
 import os
 import random
@@ -307,16 +308,14 @@ async def forward_non_stream(
 ) -> dict:
     try:
         # Step 1: Process through Encoder instance (if has MM input)
-        async def run_encoder():
-            await fanout_encoder_primer(req_data, e_urls, req_id)
-
-        await non_stream_retry_wrap(run_encoder)
+        await non_stream_retry_wrap(
+            functools.partial(fanout_encoder_primer, req_data, e_urls, req_id)
+        )
 
         # Step 2: Process through Prefill instance
-        async def run_prefill():
-            return await maybe_prefill(req_data, p_url, req_id)
-
-        req_data = await non_stream_retry_wrap(run_prefill)
+        req_data = await non_stream_retry_wrap(
+            functools.partial(maybe_prefill, req_data, p_url, req_id)
+        )
 
         async def run_decode_non_stream():
             # Step 3: Process through Decode instance
@@ -344,16 +343,14 @@ async def forward_stream(
 ) -> AsyncIterator[str]:
     try:
         # Step 1: Process through Encoder instance (if has MM input)
-        async def run_encoder():
-            await fanout_encoder_primer(req_data, e_urls, req_id)
-
-        await non_stream_retry_wrap(run_encoder)
+        await non_stream_retry_wrap(
+            functools.partial(fanout_encoder_primer, req_data, e_urls, req_id)
+        )
 
         # Step 2: Process through Prefill instance
-        async def run_prefill():
-            return await maybe_prefill(req_data, p_url, req_id)
-
-        req_data = await non_stream_retry_wrap(run_prefill)
+        req_data = await non_stream_retry_wrap(
+            functools.partial(maybe_prefill, req_data, p_url, req_id)
+        )
 
         async def run_decode_stream():
             # Step 3: Process through Decode instance
